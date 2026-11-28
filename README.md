@@ -1,14 +1,3 @@
-Siap. README lama saya perbaiki agar **akurat terhadap `mcu.py` v2.1.0** yang kemarin, plus dilengkapi bagian yang sebelumnya hilang. Koreksi utama:
-
-- **Klaim TOFU yang salah** diperbaiki: README lama bilang *"cache lama tetap dipakai sampai admin menyetujui update"* — padahal kode **fail-closed** saat digest mismatch (scan ditolak, bukan fallback). Cache lama hanya dipakai saat **gagal jaringan**.
-- **Menu 5 (Check / Refresh Signature)** didokumentasikan (sebelumnya tidak ada), termasuk alur persetujuan digest baru.
-- **Daftar glob scan** diperbarui (`.htaccess`, `*.ico`, `*.pht`, `*.phar`, `*.shtml`).
-- Perilaku baru didokumentasikan: proteksi file 0 KB, exclude `virtfs`, sanitasi keyword judol, backdoor fixed `-i`, Top IP tanpa TIME-WAIT/CLOSE, kanonisasi IPv4-mapped, fallback `ss -H`, catatan SYN cookies, peringatan non-root.
-- Ditambahkan: tabel konfigurasi, file cache turunan, exit codes, logging/rotasi, kurasi signature, troubleshooting diperluas, changelog.
-
-Salin seluruh isi berikut ke `README.md`:
-
-```markdown
 # Monitoring Commandline Utility (MCU)
 
 **Versi: 2.1.0** · Linux · Python 3.9+ · tanpa dependensi pihak ketiga
