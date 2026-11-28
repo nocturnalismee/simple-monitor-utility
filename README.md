@@ -477,5 +477,3 @@ digest baru (menu 5) atau perbarui pin:
 Lihat berkas `LICENSE` pada repositori:
 <https://github.com/nocturnalismee/simple-monitor-utility>
 ```
-
----
