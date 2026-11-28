@@ -2,7 +2,7 @@
 # Monitoring Commandline Utility
 # Original by: Arief (nocturnalismee)
 # Source: https://github.com/nocturnalismee/simple-monitor-utility
-# Version : 2.0.3 (Hardened & Production-Ready)
+# Version : 2.1.0
 
 import os
 import sys
@@ -16,6 +16,7 @@ import hashlib
 import stat
 import tempfile
 import ipaddress
+import traceback
 import urllib.request
 import urllib.error
 from datetime import datetime
@@ -25,7 +26,7 @@ from typing import Optional
 # ─────────────────────────────────────────────
 # KONFIGURASI
 # ─────────────────────────────────────────────
-VERSION = "2.0.3"
+VERSION = "2.1.0"
 LOG_DIR = "/var/log/monitor-utility"
 LOG_FILE = f"{LOG_DIR}/audit_{datetime.now().strftime('%Y%m%d')}.log"
 KEYWORD_JUDI_URL = "https://raw.githubusercontent.com/nocturnalismee/simple-monitor-utility/main/judaylist.txt"
@@ -33,8 +34,8 @@ KEYWORD_BACKDOOR_URL = "https://raw.githubusercontent.com/nocturnalismee/simple-
 
 # Set digest berikut bila ingin mewajibkan versi signature tertentu. Nilai None
 # memakai trust-on-first-use (TOFU): signature pertama dicatat dan perubahan
-# berikutnya ditolak sampai administrator memperbarui pin secara sadar
-# (gunakan menu "Refresh Signature" untuk mereset pin).
+# berikutnya ditolak sampai administrator menyetujui lewat menu
+# "Check / Refresh Signature" (atau memperbarui pin di source bila di-set).
 KEYWORD_JUDI_SHA256: Optional[str] = None
 KEYWORD_BACKDOOR_SHA256: Optional[str] = None
 
@@ -48,18 +49,35 @@ LARGE_FILE_THRESHOLD = "+1G"
 EMAIL_THRESHOLD_BYTES = 10 * 1024 * 1024 * 1024  # 10 GiB
 
 # Ekstensi web yang relevan untuk audit konten.
+# .htaccess & *.ico disertakan karena sering dipakai redirect SEO / fake-image.
 WEB_SCAN_GLOBS = ["index.*", "*.php", "*.phtml", "*.php3", "*.php4", "*.php5",
-                  "*.php7", "*.php8", "*.inc", "*.html", "*.htm"]
+                  "*.php7", "*.php8", "*.inc", "*.html", "*.htm",
+                  ".htaccess", "*.ico", "*.pht", "*.phar", "*.shtml"]
 
+# Catatan: "cache", "tmp", "checkout" dikecualikan demi performa/FP, padahal
+# juga lokasi favorit malware. Tambahkan mode thorough bila perlu.
+# "virtfs" WAJIB ada: bind-mount jailshell cPanel menunjuk file sistem asli.
 EXCLUDE_DIRS = ["cache", "tmp", "spamcleaner", "Scroller", "checkout",
                 ".cache", ".local", ".npm", ".node-gyp", "node_modules",
-                "mail"]
+                "mail", "virtfs"]
 EXCLUDE_EXTS = ["js", "map", "tpl", "ts", "log", "bak", "old", "swp",
                 "zip", "tar", "gz", "bz2", "xz", "7z", "rar"]
 
 # Timeout default untuk operasi panjang (scan backdoor, audit file).
 SCAN_TIMEOUT = 1800  # 30 menit
 DEFAULT_TIMEOUT = 300
+
+# Scan fixed-string backdoor case-insensitive (mengatasi FN varian huruf,
+# mis. "HACKED BY" vs "hacked by"). Regex tetap case-sensitive sesuai pola.
+BACKDOOR_FIXED_IGNORE_CASE = True
+
+# State yang tidak dihitung pada "Top IP" (socket pasif, bukan beban aktif).
+DDOS_IGNORE_STATES = {"TIME-WAIT", "CLOSE"}
+
+# Nama file 0 KB yang dilindungi dari penghapusan (penutup directory listing,
+# penanda VCS, konfigurasi). Cocokkan case-insensitive.
+ZERO_SIZE_PROTECTED = {"index.html", "index.htm", "index.php",
+                       ".gitkeep", ".htaccess"}
 
 # ─────────────────────────────────────────────
 # WARNA ANSI
@@ -81,7 +99,7 @@ def colorize(text: str, color: str) -> str:
 
 def strip_ansi(text: str) -> str:
     """Menghapus kode ANSI untuk perhitungan panjang string yang akurat."""
-    ansi_escape = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
+    ansi_escape = re.compile(r'\x1B(?:[@-Z\-_]|\[[0-?]*[ -/]*[@-~])')
     return ansi_escape.sub('', text)
 
 def pad_color(text: str, width: int, color: str) -> str:
@@ -182,14 +200,12 @@ def get_private_cache_dir() -> Path:
             continue
     raise OSError("Tidak dapat membuat direktori cache privat")
 
-
 def is_regular_file(path: Path) -> bool:
     """Memastikan path adalah file biasa, tanpa mengikuti symlink."""
     try:
         return stat.S_ISREG(path.lstat().st_mode)
     except OSError:
         return False
-
 
 def atomic_write(path: Path, content: bytes) -> None:
     """Menulis file dengan permission 0600 melalui replace atomik."""
@@ -207,7 +223,6 @@ def atomic_write(path: Path, content: bytes) -> None:
         except OSError:
             pass
         raise
-
 
 def create_secure_report(username: str, found_files: list) -> str:
     """Menyimpan laporan dengan nama acak di direktori privat, bukan /tmp."""
@@ -251,7 +266,6 @@ def read_cached_digest(digest_path: Path) -> Optional[str]:
     except OSError:
         return None
 
-
 def cache_matches_digest(cache_path: Path, digest: Optional[str],
                          expected_sha256: Optional[str]) -> bool:
     """Memeriksa isi cache, sidecar digest, dan optional pin konfigurasi."""
@@ -264,6 +278,16 @@ def cache_matches_digest(cache_path: Path, digest: Optional[str],
     except OSError:
         return False
 
+def download_signature_payload(url: str) -> bytes:
+    """Unduh payload signature dengan batas ukuran & timeout. Raise bila gagal."""
+    request = urllib.request.Request(
+        url, headers={"User-Agent": f"Monitor-Utility/{VERSION} (Linux)"}
+    )
+    with urllib.request.urlopen(request, timeout=15) as response:
+        payload = response.read(10 * 1024 * 1024 + 1)
+    if not payload or len(payload) > 10 * 1024 * 1024:
+        raise ValueError("Ukuran keyword list tidak valid")
+    return payload
 
 def fetch_keyword_file(url: str, cache_name: str,
                        expected_sha256: Optional[str] = None) -> Optional[str]:
@@ -283,21 +307,17 @@ def fetch_keyword_file(url: str, cache_name: str,
     cache_valid = cache_matches_digest(cache_path, cached_digest, expected_sha256)
 
     # Cache valid dan belum kadaluarsa -> langsung pakai
-    if cache_valid and time.time() - cache_path.stat().st_mtime < CACHE_TTL:
-        return str(cache_path)
+    if cache_valid:
+        try:
+            if time.time() - cache_path.stat().st_mtime < CACHE_TTL:
+                return str(cache_path)
+        except OSError:
+            pass  # file hilang/race -> anggap kadaluarsa, lanjut unduh
 
     # Download dari GitHub
     try:
         print(colorize("  [*] Mengunduh keyword list dari GitHub...", Color.CYAN))
-        request = urllib.request.Request(
-            url, headers={"User-Agent": f"Monitor-Utility/{VERSION} (Linux)"}
-        )
-        with urllib.request.urlopen(request, timeout=15) as response:
-            payload = response.read(10 * 1024 * 1024 + 1)
-
-        if not payload or len(payload) > 10 * 1024 * 1024:
-            raise ValueError("Ukuran keyword list tidak valid")
-
+        payload = download_signature_payload(url)
         received_digest = hashlib.sha256(payload).hexdigest()
         required_digest = (
             expected_sha256.lower() if expected_sha256 else cached_digest
@@ -306,8 +326,9 @@ def fetch_keyword_file(url: str, cache_name: str,
         # PENTING: digest mismatch BUKAN kondisi offline. Jangan fallback diam-diam.
         if required_digest and received_digest != required_digest:
             raise ValueError(
-                "Signature di GitHub berubah, pin SHA-256 lokal masih lama. "
-                "Gunakan menu 'Refresh Signature' untuk memperbarui."
+                "Signature di GitHub berubah dan belum disetujui. Gunakan menu "
+                "'Check / Refresh Signature' untuk meninjau & menyetujui digest "
+                "baru, atau perbarui pin KEYWORD_*_SHA256 di source."
             )
 
         atomic_write(cache_path, payload)
@@ -316,7 +337,7 @@ def fetch_keyword_file(url: str, cache_name: str,
         return str(cache_path)
 
     except ValueError as error:
-        # Digest mismatch - signature berubah, jangan fallback diam-diam
+        # Digest mismatch / payload invalid - jangan fallback diam-diam
         print(colorize(f"  [-] {error}", Color.RED))
         log(f"fetch_keyword_file: digest mismatch {url} ({error})", "error")
         return None
@@ -329,123 +350,194 @@ def fetch_keyword_file(url: str, cache_name: str,
             return str(cache_path)
         return None
 
-
-def inspect_remote_signature(url: str, cache_name: str) -> None:
-    """Menampilkan SHA-256 remote tanpa mengganti cache atau pin yang ada."""
+def inspect_remote_signature(url: str, cache_name: str) -> Optional[dict]:
+    """Menampilkan SHA-256 remote; mengembalikan info digest/payload untuk refresh."""
     try:
         cache_dir = get_private_cache_dir()
         cached_digest = read_cached_digest(cache_dir / f"{cache_name}.sha256")
-        request = urllib.request.Request(
-            url, headers={"User-Agent": f"Monitor-Utility/{VERSION} (Linux)"}
-        )
-        with urllib.request.urlopen(request, timeout=15) as response:
-            payload = response.read(10 * 1024 * 1024 + 1)
-        if not payload or len(payload) > 10 * 1024 * 1024:
-            raise ValueError("Ukuran keyword list tidak valid")
-
+        payload = download_signature_payload(url)
         remote_digest = hashlib.sha256(payload).hexdigest()
         print(colorize(f"  {cache_name}", Color.WHITE))
         print(f"    Remote SHA-256 : {remote_digest}")
         if cached_digest:
-            status = "SAMA" if remote_digest == cached_digest else "BERUBAH - review sebelum memperbarui pin"
+            status = "SAMA" if remote_digest == cached_digest else "BERUBAH - review sebelum menyetujui"
             color = Color.GREEN if remote_digest == cached_digest else Color.YELLOW
             print(colorize(f"    Cache SHA-256  : {cached_digest} [{status}]", color))
         else:
             print(colorize("    Cache SHA-256  : belum ada", Color.YELLOW))
+        return {"digest": remote_digest, "payload": payload, "cached": cached_digest}
     except Exception as error:
         print(colorize(f"  [-] Gagal memeriksa {cache_name}: {error}", Color.RED))
         log(f"inspect_remote_signature gagal untuk {url}: {error}", "error")
-
+        return None
 
 def refresh_signatures():
-    """Memeriksa hash signature remote tanpa melemahkan cache/pin lokal."""
+    """Periksa hash remote; setujui digest baru secara eksplisit bila TOFU."""
     print_header()
-    print(colorize("  [SIGNATURE] Periksa update SHA-256 remote", Color.BOLD))
-    print(colorize("  Cache dan pin lokal tidak akan diubah.\n", Color.DIM))
+    print(colorize("  [SIGNATURE] Check / Refresh SHA-256 remote", Color.BOLD))
+    print(colorize("  Pin hard-coded di source TIDAK akan ditimpa oleh menu ini.\n", Color.DIM))
 
-    if KEYWORD_JUDI_SHA256 or KEYWORD_BACKDOOR_SHA256:
-        print(colorize("  [!] Ada pin hard-coded. Bila remote berubah, review hash di bawah", Color.YELLOW))
-        print(colorize("      lalu perbarui KEYWORD_*_SHA256 di source dan deploy ulang.", Color.YELLOW))
+    try:
+        cache_dir = get_private_cache_dir()
+    except OSError as error:
+        print(colorize(f"  [-] Cache aman tidak tersedia: {error}", Color.RED))
+        press_enter()
+        return
+
+    targets = [
+        (KEYWORD_JUDI_URL, CACHE_JUDI, KEYWORD_JUDI_SHA256),
+        (KEYWORD_BACKDOOR_URL, CACHE_BACKDOOR, KEYWORD_BACKDOOR_SHA256),
+    ]
+    for url, cache_name, pin in targets:
+        info = inspect_remote_signature(url, cache_name)
         print()
+        if info is None:
+            continue
 
-    inspect_remote_signature(KEYWORD_JUDI_URL, CACHE_JUDI)
-    print()
-    inspect_remote_signature(KEYWORD_BACKDOOR_URL, CACHE_BACKDOOR)
+        if pin:
+            if info["digest"] != pin.lower():
+                print(colorize("  [!] Ada pin hard-coded dan remote BERBEDA. Menu ini tidak", Color.YELLOW))
+                print(colorize("      menimpanya. Review perubahan, perbarui KEYWORD_*_SHA256", Color.YELLOW))
+                print(colorize("      di source, lalu deploy ulang.", Color.YELLOW))
+            else:
+                print(colorize("  [+] Remote sesuai pin hard-coded.", Color.GREEN))
+            log(f"refresh_signatures: {cache_name} remote={info['digest']} pin={pin}", "info")
+            continue
 
-    log("refresh_signatures: hash remote diperiksa tanpa mengubah cache", "info")
+        if info["cached"] == info["digest"]:
+            print(colorize("  [+] Cache sudah sesuai remote.", Color.GREEN))
+            continue
+
+        # TOFU: digest baru (atau pertama kali) -> minta persetujuan eksplisit.
+        label = "inisialisasi cache pertama" if not info["cached"] else "pembaruan signature"
+        if confirm_action(f"Setujui {label} untuk {cache_name}? "
+                          f"Digest baru: {info['digest']}"):
+            try:
+                atomic_write(cache_dir / cache_name, info["payload"])
+                atomic_write(cache_dir / f"{cache_name}.sha256",
+                             f"{info['digest']}\n".encode("ascii"))
+                print(colorize(f"  [+] {cache_name} diperbarui & dipin lokal.", Color.GREEN))
+                log(f"refresh_signatures: {cache_name} disetujui admin -> {info['digest']}", "warning")
+            except OSError as error:
+                print(colorize(f"  [-] Gagal memperbarui {cache_name}: {error}", Color.RED))
+                log(f"refresh_signatures: gagal tulis {cache_name}: {error}", "error")
+        else:
+            print(colorize("  [!] Dilewati. Cache lama tetap dipakai sampai disetujui.", Color.YELLOW))
+            log(f"refresh_signatures: {cache_name} ditolak/dilewati admin", "info")
+
     print_footer("Pemeriksaan selesai")
     press_enter()
+
+# ─────────────────────────────────────────────
+# HELPER: PREPROCESS KEYWORD JUDOL
+# ─────────────────────────────────────────────
+def sanitize_keyword_list(raw_file: str, clean_file: str) -> int:
+    """Bersihkan list keyword untuk grep -F -i: strip, buang kosong/komentar,
+    dedupe case-insensitive. Baris kosong pada file -F = pola kosong yang
+    cocok dengan SEMUA file, jadi sanitasi ini wajib."""
+    seen: set = set()
+    cleaned: list = []
+    with open(raw_file, "r", encoding="utf-8", errors="ignore") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key = line.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            cleaned.append(line)
+    if not cleaned:
+        return 0
+    atomic_write(Path(clean_file), ("\n".join(cleaned) + "\n").encode("utf-8"))
+    return len(cleaned)
 
 # ─────────────────────────────────────────────
 # HELPER: PREPROCESS BACKDOOR PATTERNS
 # ─────────────────────────────────────────────
 # Escape yang dikenal GNU grep ERE. Selain ini (mis. \d, \x, \u) grep
 # memperlakukannya sebagai huruf biasa -> harus dinormalisasi.
-ERE_KNOWN_ESCAPES = set("\\.^$*+?()[]{}|/wWbBsS<>`'-")
-ERE_METACHAR = re.compile(r'[.^$*+?()\[\]{}|\\]')
+ERE_KNOWN_ESCAPES = set(".^$*+?()[]{}|/wWbBsS<>`'-")
+ERE_METACHAR = re.compile(r'[.^$*+?()\[\]{}|]')
 HEX_LITERAL = re.compile(r'^(\\x[0-9a-fA-F]{2})+$')
 
-
 def normalize_ere(pattern: str) -> str:
-    """
+    r"""
     Normalisasi pattern agar sesuai kemampuan GNU grep ERE:
-      \\d -> [0-9]      (grep TIDAK mendukung \\d; dianggap huruf 'd' literal)
-      \\D -> [^0-9]
-      \\x, \\u, dll -> \\\\x  (agar cocok dengan backslash literal di source PHP)
-    Penggantian hanya dilakukan DI LUAR bracket expression, dan '\\[' dianggap
-    kurung literal (bukan pembuka bracket).
+      \d -> [0-9]   (grep TIDAK mendukung \d; dianggap huruf 'd' literal)
+      \D -> [^0-9]
+      \x, \u, dll -> \\x (agar cocok dengan backslash literal di source PHP)
+    Bracket expression disalin UTUH (POSIX-aware: [[:alpha:]], []abc], [^]])
+    sehingga tidak ada salah parse yang membuat pola valid jatuh ke -F.
     """
-    out: list[str] = []
-    i, n, in_bracket = 0, len(pattern), False
+    out: list = []
+    i, n = 0, len(pattern)
 
     while i < n:
         char = pattern[i]
 
         if char == "\\" and i + 1 < n:
             nxt = pattern[i + 1]
-            if not in_bracket and nxt == "d":
+            if nxt == "d":
                 out.append("[0-9]"); i += 2; continue
-            if not in_bracket and nxt == "D":
+            if nxt == "D":
                 out.append("[^0-9]"); i += 2; continue
             if nxt not in ERE_KNOWN_ESCAPES:
                 out.append("\\\\"); out.append(nxt); i += 2; continue
             out.append(char); out.append(nxt); i += 2; continue
 
-        if char == "[" and not in_bracket:
-            in_bracket = True; out.append(char); i += 1; continue
-        if char == "]" and in_bracket:
-            in_bracket = False
+        if char == "[":
+            # Salin bracket expression lengkap tanpa normalisasi di dalamnya.
+            j = i + 1
+            if j < n and pattern[j] == "^":
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1  # ']' pertama di dalam bracket adalah literal
+            while j < n and pattern[j] != "]":
+                if (pattern[j] == "[" and j + 1 < n
+                        and pattern[j + 1] in ":.="):
+                    close = pattern.find(":]", j + 2)
+                    if close != -1:
+                        j = close + 2
+                        continue
+                j += 1
+            if j < n:
+                j += 1  # sertakan ']' penutup
+            out.append(pattern[i:j])
+            i = j
+            continue
+
         out.append(char); i += 1
 
     return "".join(out)
-
 
 def is_valid_ere(pattern: str, timeout: int = 5) -> bool:
     """Memastikan pola diterima grep -E. rc 0/1 = valid, rc 2 = invalid."""
     try:
         result = subprocess.run(
             ["grep", "-E", "-q", "-e", pattern, "/dev/null"],
-            capture_output=True, text=True, timeout=timeout, check=False,
+            capture_output=True, text=True, errors="replace", timeout=timeout, check=False,
         )
         return result.returncode in (0, 1)
     except (subprocess.TimeoutExpired, OSError):
         return False
 
-
 def prepare_backdoor_patterns(raw_file: str, fixed_file: str,
-                              regex_file: str) -> tuple[int, int]:
-    """
+                              regex_file: str) -> tuple:
+    r"""
     Klasifikasi tiap pattern dengan validasi nyata ke grep (bukan heuristik).
     Urutan keputusan:
       1. komentar / baris kosong      -> dibuang
-      2. hex literal murni (\\xNN..)  -> -F  (memang dimaksudkan sebagai teks)
+      2. hex literal murni (\xNN..)   -> -F  (memang dimaksudkan sebagai teks)
       3. tanpa metachar sama sekali   -> -F  (cepat, tanpa spawn subprocess)
-      4. normalisasi \\d, lalu uji grep -E:
+      4. normalisasi \d, lalu uji grep -E:
            valid   -> -E
-           invalid -> -F  (aman, tidak akan membuat grep crash)
+           invalid -> -F  (aman; dicatat sebagai fallback agar FN terlihat)
+    Return: (jumlah_fixed, jumlah_regex, jumlah_fallback_invalid).
     """
-    fixed_strings: list[str] = []
-    regex_strings: list[str] = []
+    fixed_strings: list = []
+    regex_strings: list = []
+    fallback_count = 0
 
     with open(raw_file, "r", encoding="utf-8", errors="ignore") as handle:
         for line in handle:
@@ -462,6 +554,8 @@ def prepare_backdoor_patterns(raw_file: str, fixed_file: str,
                 regex_strings.append(normalized)
             else:
                 fixed_strings.append(line)
+                fallback_count += 1
+                log(f"prepare_backdoor_patterns: regex invalid -> fallback -F: {line!r}", "warning")
 
     # Jaga-jaga agar file pattern tidak kosong total.
     if not fixed_strings:
@@ -471,7 +565,7 @@ def prepare_backdoor_patterns(raw_file: str, fixed_file: str,
 
     atomic_write(Path(fixed_file), ("\n".join(fixed_strings) + "\n").encode("utf-8"))
     atomic_write(Path(regex_file), ("\n".join(regex_strings) + "\n").encode("utf-8"))
-    return len(fixed_strings), len(regex_strings)
+    return len(fixed_strings), len(regex_strings), fallback_count
 
 # ─────────────────────────────────────────────
 # LOADING ANIMATION
@@ -502,29 +596,27 @@ class LoadingAnimation:
 # ─────────────────────────────────────────────
 # HELPER: COMMAND EXECUTION
 # ─────────────────────────────────────────────
-def run_command(args: list, timeout: int = DEFAULT_TIMEOUT) -> tuple[int, str, str]:
+def run_command(args: list, timeout: int = DEFAULT_TIMEOUT) -> tuple:
     try:
-        result = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(args, capture_output=True, text=True,
+                                errors="replace", timeout=timeout)
         return result.returncode, result.stdout.strip(), result.stderr.strip()
     except subprocess.TimeoutExpired:
         return -1, "", f"Command timeout setelah {timeout} detik"
     except Exception as e:
         return -1, "", str(e)
 
-
 def run_shell(command: str, timeout: int = DEFAULT_TIMEOUT) -> str:
     try:
         result = subprocess.run(command, shell=True, capture_output=True,
-                                text=True, timeout=timeout)
+                                text=True, errors="replace", timeout=timeout)
         return result.stdout.strip()
     except Exception as e:
         return f"[ERROR] {e}"
 
-
-def run_shell_checked(command: str, timeout: int = DEFAULT_TIMEOUT) -> tuple[int, str, str]:
+def run_shell_checked(command: str, timeout: int = DEFAULT_TIMEOUT) -> tuple:
     """Menjalankan pipeline shell dengan pipefail agar error tidak tersembunyi."""
     return run_command(["bash", "-o", "pipefail", "-c", command], timeout=timeout)
-
 
 def show_scan_error(action: str, returncode: int, stderr: str) -> None:
     """Menampilkan error command agar kegagalan tidak dianggap sebagai hasil bersih."""
@@ -538,14 +630,15 @@ def show_scan_error(action: str, returncode: int, stderr: str) -> None:
 def find_large_files():
     print_header()
     print(colorize("  [AUDIT] File Backup/Arsip > 1GB", Color.BOLD))
-    print(colorize("  Lokasi: /home/*\n", Color.DIM))
+    print(colorize("  Lokasi: /home/* (virtfs & mail dikecualikan)\n", Color.DIM))
 
     anim = LoadingAnimation("Mencari file besar")
     anim.start()
 
     returncode, results, stderr = run_shell_checked(
-        f"find /home/* -path '/home/*/mail' -prune -o -type f -size {LARGE_FILE_THRESHOLD} -print0 2>/dev/null "
-        "| xargs -0 du -sh 2>/dev/null | sort -k1,1hr"
+        f"find /home/* -path /home/virtfs -prune -o -path '/home/*/mail' -prune -o "
+        f"-type f -size {LARGE_FILE_THRESHOLD} -print0 2>/dev/null "
+        "| xargs -0 -r du -sh 2>/dev/null | sort -k1,1hr"
     )
     anim.stop("Pencarian selesai")
     print_separator()
@@ -573,7 +666,6 @@ def find_large_files():
 
     print_footer()
     press_enter()
-
 
 def check_email_usage():
     print_header()
@@ -627,11 +719,10 @@ def check_email_usage():
     print_footer()
     press_enter()
 
-
 def find_zero_size_files():
     print_header()
     print(colorize("  [AUDIT] File Berukuran 0 KB", Color.BOLD))
-    print(colorize("  Lokasi: /home/*\n", Color.DIM))
+    print(colorize("  Lokasi: /home/* (virtfs dikecualikan)\n", Color.DIM))
 
     anim = LoadingAnimation("Mencari file 0 KB")
     anim.start()
@@ -661,8 +752,10 @@ def find_zero_size_files():
     print(colorize(f"  Ditemukan {len(files)} file berukuran 0 KB:\n", Color.YELLOW))
 
     page_size = 20
+    reviewed = 0
     for i, filepath in enumerate(files):
         print(colorize(f"  [{i+1:>4}] ", Color.DIM) + filepath)
+        reviewed += 1
         if (i + 1) % page_size == 0 and (i + 1) < len(files):
             cont = input(colorize(f"\n  Tampilkan {page_size} file berikutnya? (y/n): ", Color.CYAN))
             if cont.lower() != 'y':
@@ -671,11 +764,24 @@ def find_zero_size_files():
     print_separator("-")
     log(f"find_zero_size_files: {len(files)} file ditemukan")
 
+    if reviewed < len(files):
+        print(colorize(f"  [!] Perhatian: Anda baru melihat {reviewed} dari {len(files)} file.", Color.YELLOW))
+        print(colorize("      Penghapusan tetap berlaku untuk SELURUH daftar di bawah ini.", Color.YELLOW))
+
     if confirm_action(f"Hapus {len(files)} file ini secara PERMANEN?"):
-        deleted, errors = 0, 0
+        deleted, errors, skipped = 0, 0, 0
         for filepath in files:
             try:
                 p = Path(filepath)
+                # Defense-in-depth: jangan sentuh bind-mount jailshell cPanel.
+                if "virtfs" in p.parts:
+                    skipped += 1
+                    continue
+                # Lindungi file penjaga (anti directory-listing, penanda VCS).
+                if p.name.lower() in ZERO_SIZE_PROTECTED:
+                    skipped += 1
+                    log(f"find_zero_size_files: dilindungi (nama penjaga): {filepath}")
+                    continue
                 if p.exists() and not p.is_symlink() and p.stat().st_size == 0:
                     p.unlink()
                     deleted += 1
@@ -685,6 +791,8 @@ def find_zero_size_files():
                 errors += 1
 
         print(colorize(f"\n  [+] Berhasil dihapus: {deleted} file", Color.GREEN))
+        if skipped:
+            print(colorize(f"  [!] Dilewati (dilindungi/virtfs): {skipped} file", Color.YELLOW))
         if errors:
             print(colorize(f"  [-] Gagal dihapus: {errors} file", Color.RED))
     else:
@@ -692,7 +800,6 @@ def find_zero_size_files():
 
     print_footer()
     press_enter()
-
 
 def show_disk_audit_menu():
     show_submenu("Audit Disk Usage", [
@@ -718,8 +825,23 @@ def execute_judi_scan(target_dir: str, scan_title: str):
         press_enter()
         return
 
-    if os.path.getsize(keyword_file) == 0:
-        print(colorize("  [!] File keyword kosong.", Color.YELLOW))
+    # Sanitasi wajib: baris kosong pada file grep -F = cocok semua file.
+    clean_file = f"{keyword_file}.clean"
+    try:
+        needs_clean = (not os.path.exists(clean_file)
+                       or os.path.getmtime(clean_file) < os.path.getmtime(keyword_file))
+        if needs_clean:
+            count = sanitize_keyword_list(keyword_file, clean_file)
+        else:
+            with open(clean_file, "r", encoding="utf-8", errors="ignore") as handle:
+                count = sum(1 for line in handle if line.strip())
+    except OSError as error:
+        print(colorize(f"  [-] Gagal menyiapkan keyword list: {error}", Color.RED))
+        press_enter()
+        return
+
+    if count == 0:
+        print(colorize("  [!] File keyword kosong setelah sanitasi.", Color.YELLOW))
         press_enter()
         return
 
@@ -729,13 +851,14 @@ def execute_judi_scan(target_dir: str, scan_title: str):
     print(colorize(f"  Included files : {', '.join(WEB_SCAN_GLOBS)}", Color.DIM))
     print(colorize(f"  Excluded dirs  : {', '.join(EXCLUDE_DIRS)}", Color.DIM))
     print(colorize(f"  Excluded exts  : {', '.join(EXCLUDE_EXTS)}", Color.DIM))
+    print(colorize(f"  Keyword aktif  : {count} (dedupe, tanpa komentar/baris kosong)", Color.DIM))
     print()
 
     anim = LoadingAnimation(f"Scanning {target_dir}")
     anim.start()
 
     include_args = [a for g in WEB_SCAN_GLOBS for a in ("--include", g)]
-    cmd = (["grep", "-i", "-l", "-r", "-F", "-f", keyword_file]
+    cmd = (["grep", "-i", "-l", "-r", "-F", "-f", clean_file]
            + include_args + exclude_dir_args + exclude_ext_args + [target_dir])
 
     returncode, stdout, stderr = run_command(cmd, timeout=SCAN_TIMEOUT)
@@ -760,11 +883,9 @@ def execute_judi_scan(target_dir: str, scan_title: str):
     print_footer()
     press_enter()
 
-
 def scan_judi_all():
     """Opsi 1: Scan seluruh /home"""
     execute_judi_scan("/home/", "Semua Direktori /home")
-
 
 def scan_judi_by_username():
     """Opsi 2: Scan berdasarkan username cPanel"""
@@ -790,7 +911,6 @@ def scan_judi_by_username():
 
     execute_judi_scan(target_dir, f"User: {username}")
 
-
 def scan_judi_custom_dir():
     """Opsi 3: Scan direktori custom"""
     print_header()
@@ -812,7 +932,6 @@ def scan_judi_custom_dir():
 
     execute_judi_scan(target_dir, "Custom Direktori")
 
-
 def show_judol_audit_menu():
     show_submenu("Audit Judol", [
         ("Cari Konten Judi ( Opsi All Direktori /home)", scan_judi_all),
@@ -833,8 +952,18 @@ SS_STATES = {
 # Abaikan loopback agar "Top IP" tidak didominasi proses internal server.
 IGNORE_LOOPBACK = True
 
+def canonical_ip(ip: str) -> str:
+    """Kanonisasi IPv4-mapped IPv6 (::ffff:1.2.3.4 -> 1.2.3.4) agar filter
+    loopback & hitungan per-IP tidak terpecah/terbypass pada socket dual-stack."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        return str(addr.ipv4_mapped)
+    return str(addr)
 
-def split_socket_endpoint(endpoint: str) -> tuple[Optional[str], Optional[int]]:
+def split_socket_endpoint(endpoint: str) -> tuple:
     """Mengurai endpoint ss untuk IPv4 maupun IPv6."""
     if endpoint in ("*", "*:*", "[::]:*"):
         return None, None
@@ -846,22 +975,20 @@ def split_socket_endpoint(endpoint: str) -> tuple[Optional[str], Optional[int]]:
         return None, None
     try:
         ipaddress.ip_address(host)
-        return host, int(port)
+        return canonical_ip(host), int(port)
     except ValueError:
         return None, None
-
 
 def is_noise_ip(ip: str) -> bool:
     if not IGNORE_LOOPBACK:
         return False
     try:
-        return ipaddress.ip_address(ip).is_loopback
+        return ipaddress.ip_address(canonical_ip(ip)).is_loopback
     except ValueError:
         return False
 
-
-def get_ss_connections(state: Optional[str] = None
-                       ) -> tuple[Optional[list[tuple[str, int, str, int]]], str]:
+def get_ss_connections(state: Optional[str] = None,
+                       exclude_states: Optional[set] = None) -> tuple:
     """
     Baca socket TCP/UDP via `ss`. None menandakan command gagal.
 
@@ -869,15 +996,18 @@ def get_ss_connections(state: Optional[str] = None
     berubah dari 6 menjadi 5 dan indeks posisi bergeser. Karena itu ss dipanggil
     TANPA filter, lalu state disaring di Python. Parser di bawah juga tidak
     bergantung pada posisi kolom (tahan terhadap -p / perubahan layout iproute2).
+    Fallback tanpa -H untuk iproute2 lama (header terlewati alami oleh parser).
     """
     returncode, stdout, stderr = run_command(["ss", "-H", "-n", "-t", "-u"], timeout=30)
     if returncode != 0:
-        return None, stderr or f"exit code {returncode}"
+        returncode, stdout, stderr = run_command(["ss", "-n", "-t", "-u"], timeout=30)
+        if returncode != 0:
+            return None, stderr or f"exit code {returncode}"
 
     # `ss` menampilkan ESTAB, sedangkan pemanggil lebih mudah memakai
     # istilah ESTABLISHED. State lain memakai nama yang sama seperti output ss.
     wanted = {"ESTABLISHED": "ESTAB"}.get(state.upper(), state.upper()) if state else None
-    connections: list[tuple[str, int, str, int]] = []
+    connections: list = []
 
     for line in stdout.splitlines():
         fields = line.split()
@@ -885,8 +1015,7 @@ def get_ss_connections(state: Optional[str] = None
             continue
 
         row_state: Optional[str] = None
-        endpoints: list[tuple[str, int]] = []
-
+        endpoints: list = []
         for token in fields:
             host, port = split_socket_endpoint(token)
             if host is not None and port is not None:
@@ -896,20 +1025,18 @@ def get_ss_connections(state: Optional[str] = None
 
         if len(endpoints) < 2:
             continue
-
         (local_ip, local_port), (peer_ip, peer_port) = endpoints[-2], endpoints[-1]
-
         if wanted and row_state != wanted:
+            continue
+        if exclude_states and row_state in exclude_states:
             continue
         if is_noise_ip(peer_ip):
             continue
-
         connections.append((local_ip, local_port, peer_ip, peer_port))
 
     return connections, ""
 
-
-def print_connection_counts(counts: dict[str, int], warning: int, critical: int) -> None:
+def print_connection_counts(counts: dict, warning: int, critical: int) -> None:
     if not counts:
         print(colorize("  Tidak ada koneksi yang dapat diatribusikan ke IP klien.", Color.YELLOW))
         return
@@ -919,23 +1046,22 @@ def print_connection_counts(counts: dict[str, int], warning: int, critical: int)
         color = Color.RED if count > critical else Color.YELLOW if count > warning else Color.RESET
         print("  " + pad_color(str(count), 12, color) + ip)
 
-
 def track_ddos_by_ip():
     print_header()
     print(colorize("  [DDoS] Top IP berdasarkan socket TCP/UDP aktif", Color.BOLD))
     print(colorize("  Catatan: jumlah socket bukan packet rate/bandwidth.", Color.DIM))
+    print(colorize("  State TIME-WAIT/CLOSE diabaikan (socket pasif).", Color.DIM))
     print_separator()
-    connections, error = get_ss_connections()
+    connections, error = get_ss_connections(exclude_states=DDOS_IGNORE_STATES)
     if connections is None:
         show_scan_error("Pembacaan socket dengan ss", -1, error)
     else:
-        counts: dict[str, int] = {}
+        counts: dict = {}
         for _, _, peer_ip, _ in connections:
             counts[peer_ip] = counts.get(peer_ip, 0) + 1
         print_connection_counts(counts, warning=20, critical=100)
     print_footer()
     press_enter()
-
 
 def check_httpd_connections():
     print_header()
@@ -946,7 +1072,7 @@ def check_httpd_connections():
     if connections is None:
         show_scan_error("Pembacaan koneksi HTTP/HTTPS", -1, error)
     else:
-        counts: dict[str, int] = {}
+        counts: dict = {}
         for _, local_port, peer_ip, _ in connections:
             if local_port in (80, 443):
                 counts[peer_ip] = counts.get(peer_ip, 0) + 1
@@ -954,16 +1080,23 @@ def check_httpd_connections():
     print_footer()
     press_enter()
 
-
 def check_syn_recv():
     print_header()
     print(colorize("  [DDoS] IP dengan status SYN_RECV (indikasi SYN Flood)", Color.BOLD))
+    # SYN cookies membuat flood nyata TIDAK menghasilkan entri SYN-RECV.
+    try:
+        syncookies = Path("/proc/sys/net/ipv4/tcp_syncookies").read_text().strip()
+        if syncookies != "0":
+            print(colorize(f"  [!] tcp_syncookies={syncookies}: SYN flood bisa tidak terlihat di sini.", Color.YELLOW))
+            print(colorize("      Korelasikan dengan: nstat -az | grep -i syn / netstat -s", Color.DIM))
+    except OSError:
+        pass
     print_separator()
     connections, error = get_ss_connections("syn-recv")
     if connections is None:
         show_scan_error("Pembacaan koneksi SYN_RECV", -1, error)
     else:
-        counts: dict[str, int] = {}
+        counts: dict = {}
         for _, _, peer_ip, _ in connections:
             counts[peer_ip] = counts.get(peer_ip, 0) + 1
         if counts:
@@ -974,7 +1107,6 @@ def check_syn_recv():
             print(colorize("  [+] Tidak ada koneksi SYN_RECV ditemukan.", Color.GREEN))
     print_footer()
     press_enter()
-
 
 def show_ddos_menu():
     show_submenu("Mitigasi DDoS", [
@@ -991,35 +1123,8 @@ def perform_scan():
     print(colorize("  [BACKDOOR] Scanner Script Backdoor", Color.BOLD))
     print(colorize(f"  Source: {KEYWORD_BACKDOOR_URL}\n", Color.DIM))
 
-    raw_keyword_file = fetch_keyword_file(KEYWORD_BACKDOOR_URL, CACHE_BACKDOOR, KEYWORD_BACKDOOR_SHA256)
-    if not raw_keyword_file or os.path.getsize(raw_keyword_file) == 0:
-        print(colorize("  [-] Keyword list tidak tersedia atau kosong.", Color.RED))
-        press_enter()
-        return
-
-    fixed_file = f"{raw_keyword_file}.fixed"
-    regex_file = f"{raw_keyword_file}.regex"
-
-    # Cek cache pre-processor
-    needs_processing = (
-        not os.path.exists(fixed_file)
-        or not os.path.exists(regex_file)
-        or os.path.getmtime(fixed_file) < os.path.getmtime(raw_keyword_file)
-    )
-
-    if needs_processing:
-        print(colorize("  [*] Menganalisa dan memisahkan pattern backdoor...", Color.CYAN))
-        try:
-            n_fixed, n_regex = prepare_backdoor_patterns(raw_keyword_file, fixed_file, regex_file)
-        except (OSError, subprocess.SubprocessError) as error:
-            print(colorize(f"  [-] Gagal menyiapkan pattern backdoor: {error}", Color.RED))
-            log(f"prepare_backdoor_patterns gagal: {error}", "error")
-            press_enter()
-            return
-        print(colorize(f"  [+] {n_fixed} literal + {n_regex} regex siap dipakai.", Color.GREEN))
-    else:
-        print(colorize("  [+] Menggunakan pattern backdoor dari cache lokal.", Color.GREEN))
-
+    # Prompt username DI AWAL agar tidak ada kerja preprocessing terbuang
+    # bila username salah/tidak ada.
     username = input(colorize("  Masukkan username cPanel yang ingin di-scan: ", Color.CYAN)).strip()
     if not username or not re.match(r'^[a-zA-Z0-9_\-]{1,32}$', username):
         print(colorize("  [-] Username kosong atau tidak valid.", Color.RED))
@@ -1032,6 +1137,38 @@ def perform_scan():
         press_enter()
         return
 
+    raw_keyword_file = fetch_keyword_file(KEYWORD_BACKDOOR_URL, CACHE_BACKDOOR, KEYWORD_BACKDOOR_SHA256)
+    if not raw_keyword_file or os.path.getsize(raw_keyword_file) == 0:
+        print(colorize("  [-] Keyword list tidak tersedia atau kosong.", Color.RED))
+        press_enter()
+        return
+
+    fixed_file = f"{raw_keyword_file}.fixed"
+    regex_file = f"{raw_keyword_file}.regex"
+
+    # Cek cache pre-processor (kedua file turunan harus lebih baru dari raw).
+    needs_processing = (
+        not os.path.exists(fixed_file)
+        or not os.path.exists(regex_file)
+        or os.path.getmtime(fixed_file) < os.path.getmtime(raw_keyword_file)
+        or os.path.getmtime(regex_file) < os.path.getmtime(raw_keyword_file)
+    )
+
+    if needs_processing:
+        print(colorize("  [*] Menganalisa dan memisahkan pattern backdoor...", Color.CYAN))
+        try:
+            n_fixed, n_regex, n_fallback = prepare_backdoor_patterns(raw_keyword_file, fixed_file, regex_file)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(colorize(f"  [-] Gagal menyiapkan pattern backdoor: {error}", Color.RED))
+            log(f"prepare_backdoor_patterns gagal: {error}", "error")
+            press_enter()
+            return
+        print(colorize(f"  [+] {n_fixed} literal + {n_regex} regex siap dipakai.", Color.GREEN))
+        if n_fallback:
+            print(colorize(f"  [!] {n_fallback} pola regex invalid dialihkan ke literal (lihat audit log).", Color.YELLOW))
+    else:
+        print(colorize("  [+] Menggunakan pattern backdoor dari cache lokal.", Color.GREEN))
+
     print(colorize(f"\n  Memulai scan pada: {website_dir}", Color.CYAN))
     anim = LoadingAnimation(f"Scanning /home/{username}")
     anim.start()
@@ -1040,9 +1177,10 @@ def perform_scan():
     exclude_dir_args = [a for d in EXCLUDE_DIRS   for a in ("--exclude-dir", d)]
     grep_base = ["grep", "-r", "-l"] + include_args + exclude_dir_args
 
-    # Scan Fixed Strings
+    # Scan Fixed Strings (case-insensitive bila diaktifkan; regex tetap sensitif)
+    fixed_flags = ["-F"] + (["-i"] if BACKDOOR_FIXED_IGNORE_CASE else [])
     rc1, out1, err1 = run_command(
-        grep_base + ["-F", "-f", fixed_file, website_dir], timeout=SCAN_TIMEOUT
+        grep_base + fixed_flags + ["-f", fixed_file, website_dir], timeout=SCAN_TIMEOUT
     )
     # Scan Regex
     rc2, out2, err2 = run_command(
@@ -1116,7 +1254,6 @@ def show_submenu(title: str, menu_items: list):
             print(colorize("  [-] Masukkan angka.", Color.RED))
             time.sleep(1)
 
-
 def show_system_info():
     try:
         hostname = run_shell('hostname').strip()
@@ -1133,17 +1270,20 @@ def show_system_info():
     except Exception:
         pass
 
-
 def main_menu():
     setup_logging()
     log(f"Session dimulai - PID {os.getpid()}")
 
+    if os.geteuid() != 0:
+        print(colorize("  [!] Tidak berjalan sebagai root: scan /home mungkin tidak lengkap.", Color.YELLOW))
+        log("Session dimulai tanpa root: hasil scan mungkin tidak lengkap", "warning")
+
     menu_items = [
-        ("Audit Disk",               show_disk_audit_menu),
-        ("Audit Judol",              show_judol_audit_menu),
-        ("Mitigasi DDoS",            show_ddos_menu),
-        ("Mitigasi Backdoor (beta)", perform_scan),
-        ("Check Signature Update",   refresh_signatures),
+        ("Audit Disk",                 show_disk_audit_menu),
+        ("Audit Judol",                show_judol_audit_menu),
+        ("Mitigasi DDoS",              show_ddos_menu),
+        ("Mitigasi Backdoor (beta)",   perform_scan),
+        ("Check / Refresh Signature",  refresh_signatures),
     ]
 
     while True:
@@ -1176,7 +1316,6 @@ def main_menu():
             print(colorize("  [-] Masukkan angka.", Color.RED))
             time.sleep(1)
 
-
 if __name__ == "__main__":
     if sys.version_info < (3, 9):
         print("ERROR: Python 3.9+ diperlukan.")
@@ -1187,3 +1326,7 @@ if __name__ == "__main__":
         print(colorize("\n\n  [!] Dibatalkan oleh user (Ctrl+C).", Color.YELLOW))
         log("Session diinterupsi oleh KeyboardInterrupt", "warning")
         sys.exit(130)
+    except Exception:
+        log("Session berakhir karena exception tak terduga:\n" + traceback.format_exc(), "error")
+        print(colorize("\n  [-] Terjadi kesalahan tak terduga. Detail dicatat di audit log.", Color.RED))
+        sys.exit(1)
